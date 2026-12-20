@@ -1,0 +1,59 @@
+# Matches the e2 studio style of RL78_1Wire_I2C.c: tabs (4 wide), braces on the same line,
+# case labels flush with switch, no line wrapping, includes left in their original order.
+# Used by clangd / C/C++ "Format Document" (Shift+Alt+F). Needs clang-format 16 or newer.
+Language: Cpp
+BasedOnStyle: LLVM
+
+# Indentation: tabs, 4 wide
+UseTab: ForIndentation
+TabWidth: 4
+IndentWidth: 4
+ContinuationIndentWidth: 8
+IndentCaseLabels: false
+IndentGotoLabels: true
+IndentPPDirectives: None
+
+# Braces: on the same line, but "else" starts a new line after "}"
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterCaseLabel: false
+  AfterControlStatement: Never
+  AfterEnum: false
+  AfterFunction: false
+  AfterStruct: false
+  AfterUnion: false
+  AfterExternBlock: false
+  BeforeElse: false
+  BeforeWhile: false
+  SplitEmptyFunction: false
+  SplitEmptyRecord: false
+
+# Never wrap long lines or reflow comments
+ColumnLimit: 0
+ReflowComments: false
+
+# Spacing
+SpaceBeforeParens: ControlStatements
+SpaceAfterCStyleCast: true
+Cpp11BracedListStyle: false
+PointerAlignment: Right
+SpacesBeforeTrailingComments: 1
+AlignTrailingComments:
+  Kind: Never
+AlignConsecutiveAssignments: None
+AlignConsecutiveDeclarations: None
+AlignConsecutiveMacros: None
+AlignOperands: DontAlign
+AlignAfterOpenBracket: DontAlign
+
+# Keep short statements on their own lines
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: true
+
+# Blank lines and includes
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false
+SortIncludes: Never

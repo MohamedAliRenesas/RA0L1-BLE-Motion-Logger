@@ -1,0 +1,14 @@
+# Build output and generated files
+build/
+.cache/
+compile_commands.json
+CMakeUserPresets.json
+
+# Python
+gui_script/.venv/
+__pycache__/
+.pytest_cache/
+gui_script/logs/
+
+# Packaged viewer
+gui_script/release/
