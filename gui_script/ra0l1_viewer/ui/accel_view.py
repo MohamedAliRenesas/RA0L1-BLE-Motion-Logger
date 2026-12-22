@@ -18,14 +18,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ra0l1_viewer.models import AccelBuffer, BufferView, Point, connect_mask
+from ra0l1_viewer.models import AccelFeed, BufferView, Hold, Point, connect_mask
 from ra0l1_viewer.ui import theme
 
 WINDOW_CHOICES_S = (5, 10, 30, 60)
 DEFAULT_WINDOW_S = 10
 FIXED_RANGE_G = 2.0
 # Draw a dot on every point while the plot is sparse, so it's clear where the
-# real samples are (v0 gives ~1-2 points/s). Above this many visible points
+# real samples are (~1-2 points/s with v0, ~8 with v1 while moving). Above this many visible points
 # the dots would just clutter the plot and cost redraw time, so lines only.
 SYMBOL_MAX_POINTS = 400
 # Fetch a little history beyond the left edge so lines enter from the edge
@@ -79,21 +79,25 @@ class ReadoutTile(QFrame):
 class AccelView(QWidget):
     """Readout tiles, plot controls and the rolling plot.
 
-    Data comes from an AccelBuffer filled by the main window. refresh(now) is
-    called by the main window's frame timer (~30 Hz), never per packet.
+    Data comes from an AccelFeed that the main window passes every advert to.
+    refresh(now) is called by the main window's frame timer (~30 Hz), never per packet.
+
+    While a v1 board is still it sends no new samples, so its resting values are
+    drawn as dashed lines ("holds") without dots: known values, but not new samples.
 
     Pause freezes the plot and readouts so they can be inspected (drag to pan,
     wheel to zoom). The buffer keeps filling in the background, so nothing is
     lost, and Resume returns to the live view.
     """
 
-    def __init__(self, buffer: AccelBuffer, parent: QWidget | None = None):
+    def __init__(self, feed: AccelFeed, parent: QWidget | None = None):
         super().__init__(parent)
-        self._buffer = buffer
+        self._feed = feed
+        self._buffer = feed.buffer
         self._window_s = DEFAULT_WINDOW_S
         self._symbols_on = True
         self._paused = False
-        self._frozen: BufferView | None = None  # snapshot shown while paused
+        self._frozen: tuple[BufferView, list[Hold]] | None = None  # snapshot shown while paused
         self._frozen_now = 0.0
 
         # --- readouts ---
@@ -160,7 +164,7 @@ class AccelView(QWidget):
         # Legend in one row at the bottom-left: the top edge is where clipped
         # +2 g samples sit, and -2 g is rarely reached.
         self._legend = pi.addLegend(
-            offset=(10, -10), colCount=5, brush=pg.mkBrush(theme.BG + "d0"), pen=pg.mkPen(theme.BORDER)
+            offset=(10, -10), colCount=6, brush=pg.mkBrush(theme.BG + "d0"), pen=pg.mkPen(theme.BORDER)
         )
 
         self._curves: dict[str, pg.PlotDataItem] = {}
@@ -185,6 +189,15 @@ class AccelView(QWidget):
         )
         self._curves["mag"].setVisible(False)
         self._legend.removeItem(self._curves["mag"])
+
+        # Dashed lines while the board is still. |a| is always dashed, so its hold is dotted.
+        self._hold_curves: dict[str, pg.PlotDataItem] = {}
+        for axis in ("x", "y", "z", "mag"):
+            style = Qt.PenStyle.DotLine if axis == "mag" else Qt.PenStyle.DashLine
+            self._hold_curves[axis] = pi.plot(pen=pg.mkPen(theme.AXIS_COLORS[axis], width=1.5, style=style))
+        # For the legend only: one neutral entry instead of one per axis.
+        hold_key = pg.PlotDataItem(pen=pg.mkPen(theme.MUTED, width=1.5, style=Qt.PenStyle.DashLine))
+        self._legend.addItem(hold_key, "still")
 
         # Rings around samples pinned at the int16 limit (on the clipped axis only).
         self._clip_marks = pg.ScatterPlotItem(
@@ -217,12 +230,15 @@ class AccelView(QWidget):
         """Redraw from the buffer. x axis is seconds relative to now (0 = now)."""
         if self._paused:
             return
-        self._draw(self._buffer.view(t_min=now - self._window_s - LEFT_MARGIN_S), now)
+        t_min = now - self._window_s - LEFT_MARGIN_S
+        # Cut holds at the left edge too: a dashed line from an hour ago is slow to draw.
+        holds = [h._replace(t0=max(h.t0, t_min)) for h in self._feed.holds(now) if h.t1 > t_min]
+        self._draw(self._buffer.view(t_min=t_min), holds, now)
         self._show_readout(self._buffer.latest())
 
     # --- drawing -------------------------------------------------------------
 
-    def _draw(self, v: BufferView, now: float) -> None:
+    def _draw(self, v: BufferView, holds: list[Hold], now: float) -> None:
         x = v.t - now
 
         want_symbols = np.count_nonzero(x >= -self._window_s) <= SYMBOL_MAX_POINTS
@@ -231,12 +247,20 @@ class AccelView(QWidget):
             for curve in self._curves.values():
                 curve.setSymbol("o" if want_symbols else None)
 
-        # Break lines where gap_before is set (no signal for > 5 s, board reset).
+        # Break lines where gap_before is set (no signal for > 5 s, board reset, end of a hold).
         connect = connect_mask(v.gap_before)
         for i, axis in enumerate("xyz"):
             self._curves[axis].setData(x, v.xyz[:, i], connect=connect)
         if self._show_mag.isChecked():
             self._curves["mag"].setData(x, np.linalg.norm(v.xyz, axis=1), connect=connect)
+
+        # Each hold is one flat line: two points, joined in pairs.
+        hold_x = np.array([t - now for h in holds for t in (h.t0, h.t1)])
+        hold_y = np.repeat(np.array([h.xyz for h in holds]).reshape(-1, 3), 2, axis=0)
+        for i, axis in enumerate("xyz"):
+            self._hold_curves[axis].setData(hold_x, hold_y[:, i], connect="pairs")
+        if self._show_mag.isChecked():
+            self._hold_curves["mag"].setData(hold_x, np.linalg.norm(hold_y, axis=1), connect="pairs")
 
         rows, cols = np.nonzero(v.clipped)
         self._clip_marks.setData(x=x[rows], y=v.xyz[rows, cols])
@@ -258,7 +282,7 @@ class AccelView(QWidget):
         self._window_s = self._window_box.currentData()
         self._plot_item.setXRange(-self._window_s, 0, padding=0)
         if self._paused:
-            self._draw(self._frozen, self._frozen_now)  # symbol density may change
+            self._draw(*self._frozen, self._frozen_now)  # symbol density may change
 
     def _on_auto_y_toggled(self, _checked: bool) -> None:
         self._apply_y_range()
@@ -276,10 +300,11 @@ class AccelView(QWidget):
         if checked:
             self._legend.addItem(curve, "|a|")
             if self._paused:
-                self._draw(self._frozen, self._frozen_now)
+                self._draw(*self._frozen, self._frozen_now)
         else:
             self._legend.removeItem(curve)
             curve.setData([], [], connect="auto")
+            self._hold_curves["mag"].setData([], [], connect="auto")
 
     def _on_pause_toggled(self, paused: bool) -> None:
         self._paused = paused
@@ -289,8 +314,8 @@ class AccelView(QWidget):
             # Snapshot the whole buffer (not just the window) so it can be
             # panned back through; x = 0 is the moment of pausing.
             self._frozen_now = time.perf_counter()
-            self._frozen = self._buffer.view()
-            self._draw(self._frozen, self._frozen_now)
+            self._frozen = (self._buffer.view(), self._feed.holds(self._frozen_now))
+            self._draw(*self._frozen, self._frozen_now)
             pi.setLabel("bottom", "time before pause", units="s")
             pi.setMouseEnabled(x=True, y=True)
         else:

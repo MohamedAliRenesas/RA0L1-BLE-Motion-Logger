@@ -1,4 +1,4 @@
-#Thu Dec 17 10:51:00 EST 2026
+#Tue Dec 22 07:22:43 EST 2026
 com.renesas.cdt.ddsc.content/com.renesas.cdt.ddsc.content.defaultlinkerscript=script/fsp.lld
 com.renesas.cdt.ddsc.contentgen.options/options/suppresswarningspaths=ra/arm,ra/aws,ra/intel/tinycrypt/lib/source,ra/renesas
 com.renesas.cdt.ddsc.contentgen.options/options/toolchainversion=22.1.0

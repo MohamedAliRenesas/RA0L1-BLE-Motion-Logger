@@ -488,7 +488,7 @@ FSP Configuration
     Instance "FreeRTOS Heap 4"
   Object "g_imu_buf Queue"
     Symbol: g_imu_buf
-    Item Size (Bytes): 6
+    Item Size (Bytes): 14
     Queue Length (Items): 1
     Memory Allocation: Static
     

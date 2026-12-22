@@ -55,14 +55,6 @@ list(REMOVE_ITEM Source_Files ${EXCLUDED_SOURCE_FILES})
 
 
 file(GLOB_RECURSE Companion_Source_Files
-    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.cxx
-    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.S
-    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.asm
-    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.sx
-    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.msa
     ${CMAKE_CURRENT_SOURCE_DIR}/ra/aws/*.c
     ${CMAKE_CURRENT_SOURCE_DIR}/ra/aws/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ra/aws/*.cc
@@ -71,6 +63,14 @@ file(GLOB_RECURSE Companion_Source_Files
     ${CMAKE_CURRENT_SOURCE_DIR}/ra/aws/*.asm
     ${CMAKE_CURRENT_SOURCE_DIR}/ra/aws/*.sx
     ${CMAKE_CURRENT_SOURCE_DIR}/ra/aws/*.msa
+    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.cxx
+    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.S
+    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.asm
+    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.sx
+    ${CMAKE_CURRENT_SOURCE_DIR}/ra/arm/*.msa
     ${CMAKE_CURRENT_SOURCE_DIR}/ra/intel/tinycrypt/lib/source/*.c
     ${CMAKE_CURRENT_SOURCE_DIR}/ra/intel/tinycrypt/lib/source/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ra/intel/tinycrypt/lib/source/*.cc

@@ -1,6 +1,7 @@
 /*
  *  File Name    : ble_thread_entry.c
- *  Description  : C source file containing the BLE Thread, which boots the DA14531 and advertises IMU X/Y/Z data
+ *  Description  : C source file containing the BLE Thread, which boots the DA14531 and advertises payload v1
+ *                 IMU blocks (sequence number, motion flag, two X/Y/Z samples) received from the IMU Thread
  *  Creation Date: 2025-11-25
  *  Author: Mohamed Ali	<mohamed.ali.zg@renesas.com>
  */
@@ -27,6 +28,7 @@ ble_abs_gatt_client_callback_set_t gs_abs_gattc_cb_param[] = {
 void ble_thread_entry(void *pvParameters) {
 	FSP_PARAMETER_NOT_USED(pvParameters);
 	g_ble_event_group_handle = xEventGroupCreate(); // Create BLE event group
+	imu_ble_packet_t packet = { 0 }; // Struct for IMU Thread queue storage
 
 	/* Initialize BLE GAP parameters */
 	st_ble_gap_adv_param_t ble_param = { 0 };
@@ -51,6 +53,15 @@ void ble_thread_entry(void *pvParameters) {
 		TYPE_MANUFACTURER,
 		RENESAS_ID_LOW_BYTE,
 		RENESAS_ID_HIGH_BYTE,
+		IMU_PAYLOAD_VER,
+		IMU_PLACEHOLDER,
+		IMU_PLACEHOLDER,
+		IMU_PLACEHOLDER,
+		IMU_PLACEHOLDER,
+		IMU_PLACEHOLDER,
+		IMU_PLACEHOLDER,
+		IMU_PLACEHOLDER,
+		IMU_PLACEHOLDER,
 		IMU_PLACEHOLDER,
 		IMU_PLACEHOLDER,
 		IMU_PLACEHOLDER,
@@ -61,7 +72,8 @@ void ble_thread_entry(void *pvParameters) {
 
 	ble_data.p_data = payload; // Consists of device name, ID, and IMU buffer
 	ble_data.data_length = sizeof(payload);
-	const uint8_t imu_offset = (uint8_t) ble_data.data_length - BLE_IMU_BUF_LEN; // Index to start of IMU buffer
+	const uint8_t imu_offset = BLE_PAYLOAD_LEN - BLE_IMU_BUF_LEN; // Index to start of IMU buffer
+	const uint8_t header_offset = imu_offset - IMU_HEADER_LEN; // Index to start of IMU struct fields
 
 	/* Bring up DA14531, initialize BLE stack and GAP layer */
 	RM_BLE_ABS_Open(&g_ble_abs0_ctrl, &g_ble_abs0_cfg);
@@ -90,10 +102,17 @@ void ble_thread_entry(void *pvParameters) {
 
 		/* Update BLE payload if IMU event bits are set */
 		if (bits & BLE_IMU_EVENT) {
-			R_BLE_GAP_StopAdv(0); // Stop advertising
-			xQueueReceive(g_imu_buf, &payload[imu_offset], 0); // Update payload with new IMU data
-			R_BLE_GAP_SetAdvSresData(&ble_data); // Store advertising data in BLE driver
-			R_BLE_GAP_StartAdv(0, 0, 0); // Resume advertising with new data
+			/* Copy IMU queue into local packet struct */
+			if (xQueueReceive(g_imu_buf, &packet, 0) == pdPASS) {
+				payload[header_offset + 1] = packet.seq; // Update payload with sequence
+				payload[header_offset + 2] = packet.motion; // Update payload with motion flag
+
+				/* Copy IMU samples into BLE payload and advertise */
+				memcpy(&payload[imu_offset], packet.samples, BLE_IMU_BUF_LEN);
+				R_BLE_GAP_StopAdv(0); // Stop advertising
+				R_BLE_GAP_SetAdvSresData(&ble_data); // Store advertising data in BLE driver
+				R_BLE_GAP_StartAdv(0, 0, 0); // Resume advertising with new data
+			}
 		}
 	}
 }

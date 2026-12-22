@@ -375,7 +375,7 @@
     </module>
     <object id="rtos.awsfreertos.object.queue.323045862">
       <property id="rtos.awsfreertos.object.queue.symbol" value="g_imu_buf"/>
-      <property id="rtos.awsfreertos.object.queue.item_size" value="6"/>
+      <property id="rtos.awsfreertos.object.queue.item_size" value="14"/>
       <property id="rtos.awsfreertos.object.queue.queue_length" value="1"/>
       <property id="rtos.awsfreertos.object.queue.allocation" value="rtos.awsfreertos.object.queue.allocation.static"/>
     </object>

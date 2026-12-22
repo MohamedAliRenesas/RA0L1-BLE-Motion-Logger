@@ -3,6 +3,7 @@
     python app.py                        scan for the board over BLE (passive)
     python app.py --active               active BLE scanning instead
     python app.py --sim                  fake data, no hardware needed
+    python app.py --sim --sim-version 0  fake data from the older v0 firmware
     python app.py --sim --sim-interval-ms 50 --sim-capture 0.2
                                          preview a faster advertising interval
     python app.py --log-dir D:\\logs     where "Record CSV" writes (default: logs\\ here)
@@ -43,10 +44,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Live viewer for the RA0L1 BLE motion logger.")
     p.add_argument("--active", action="store_true", help="active BLE scanning (default passive)")
     p.add_argument("--sim", action="store_true", help="use the simulator instead of BLE")
+    p.add_argument("--sim-version", type=int, choices=(0, 1), default=1,
+                   help="payload version to simulate (default 1, the current firmware)")
     p.add_argument("--sim-interval-ms", type=int, default=200,
                    help="simulated advertising interval in ms (firmware: 200)")
-    p.add_argument("--sim-capture", type=float, default=0.2,
-                   help="fraction of simulated adverts the PC hears (0-1, Windows measured ~0.2)")
+    p.add_argument("--sim-capture", type=float, default=None,
+                   help="fraction of simulated adverts the PC hears, 0-1 "
+                        "(default as measured on Windows: 0.16 for v1, 0.2 for v0)")
     p.add_argument("--log-dir", type=Path, default=default_log_dir(),
                    help="folder for CSV recordings (default: logs next to app.py or the .exe)")
     return p.parse_args(argv)
@@ -64,8 +68,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.sim:
         from ra0l1_viewer.simulator import Simulator
 
-        source = Simulator(interval_ms=args.sim_interval_ms, capture=args.sim_capture)
-        source_name = f"Simulator ({args.sim_interval_ms} ms, {args.sim_capture:.0%} heard)"
+        source = Simulator(interval_ms=args.sim_interval_ms, capture=args.sim_capture,
+                           version=args.sim_version)
+        source_name = f"Simulator v{source.version} ({source.interval_ms} ms, {source.capture:.0%} heard)"
     else:
         from ra0l1_viewer.ble_scanner import BleScanner
 

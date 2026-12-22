@@ -9,7 +9,8 @@
     "clangd.arguments": [
       "--query-driver=${env:ARM_LLVM_TOOLCHAIN_PATH}*",
       "--compile-commands-dir=${workspaceFolder}",
-      "--background-index"
+      "--background-index",
+      "--header-insertion=never"
     ],
     "cmake.options.advanced": {
       "testPreset": {

@@ -15,11 +15,15 @@ LINK_TOOLTIP = (
     "No BLE connection is ever opened: the board only advertises."
 )
 MOTION_TOOLTIP = (
-    "In motion: the payload is changing (the IMU's wake-on-motion is firing).\n"
-    "Still: after motion ends the board sends its resting orientation and enters\n"
-    "Software Standby; once that payload has repeated unchanged for 1 s, the\n"
-    "board is shown as still. The DA14531 keeps advertising throughout.\n"
-    "A slow tilt doesn't wake the IMU, so it shows as still."
+    "In motion: the IMU's wake-on-motion is firing, or the LED is still fading\n"
+    "(up to about 2 s after the last motion).\n"
+    "Still: the board has sent its resting orientation and entered Software\n"
+    "Standby. The DA14531 keeps advertising throughout.\n"
+    "A slow tilt doesn't wake the IMU, so it shows as still.\n"
+    "\n"
+    "Payload v1: the board sends its motion state in every advert.\n"
+    "Payload v0: worked out here. In motion while the payload changes, still once\n"
+    "it has repeated unchanged for 1 s."
 )
 
 

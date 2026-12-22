@@ -1,6 +1,6 @@
 # RA0L1 BLE Motion Logger
 
-This FreeRTOS application turns the FPB-RA0L1 into a low-power motion beacon. An ICM-42670-P accelerometer wakes the RA0L1 when it detects motion, the IMU Thread reads the new X/Y/Z sample over I2C, and a DA14531 Bluetooth LE module broadcasts it in non-connectable advertisements through FSP's GTL driver. LED2 brightens with the amount of motion and fades out once the board is still, after which the RA0L1 returns to Software Standby while the DA14531 keeps advertising on its own. The project uses FSP 6.6.0 and fits within the RA0L1's 16 KB SRAM. A desktop viewer in [`gui_script`](gui_script) plots the broadcast data live.
+This FreeRTOS application turns the FPB-RA0L1 into a low-power motion beacon. An ICM-42670-P accelerometer wakes the RA0L1 when it detects motion, the IMU Thread reads X/Y/Z samples over I2C and packs them into two-sample blocks, and a DA14531 Bluetooth LE module broadcasts each block in non-connectable advertisements through FSP's GTL driver. LED2 brightens with the amount of motion and fades out once the board is still, after which the RA0L1 returns to Software Standby while the DA14531 keeps advertising on its own. The project uses FSP 6.6.0 and fits within the RA0L1's 16 KB SRAM. A desktop viewer in [`gui_script`](gui_script) plots the broadcast data live.
 
 ## Application structure
 
@@ -15,11 +15,13 @@ This FreeRTOS application turns the FPB-RA0L1 into a low-power motion beacon. An
 
 The thread then opens the low-power driver (`g_lpm0`, Software Standby), enables IRQ6 on **P409** for INT1, and starts the TAU PWM that drives LED2: TAU channel 0 sets a 1 kHz period from the 32 MHz CK00 clock (32,000 counts), and channel 2 outputs the duty cycle on **TO02 / P104**.
 
-Each WOM interrupt runs `motion_irq()`, which wakes the thread with a task notification. The thread reads the sample starting at `ACCEL_DATA_X1`, measures the motion as |ΔX| + |ΔY| + |ΔZ| against the previous sample, and adds 1/16 of it (`TAU_PWM_STEP`) to the LED2 duty cycle, capped at 100% (`TAU_MAX_COUNT`). The first sample after the LED goes dark only seeds the comparison. Every sample overwrites `g_imu_buf`, and every fifth one (`IMU_ADV_INT`) sets `BLE_IMU_EVENT` to request an advertising update.
+Each WOM interrupt runs `motion_irq()`, which wakes the thread with a task notification. The thread reads the sample starting at `ACCEL_DATA_X1`, measures the motion as |ΔX| + |ΔY| + |ΔZ| against the previous sample, and adds 1/16 of it (`TAU_PWM_STEP`) to the LED2 duty cycle, capped at 100% (`TAU_MAX_COUNT`). The first sample after power-on or a rest only seeds the comparison and isn't advertised, so an old sample never ends up in a new block.
 
-While LED2 is lit, the thread waits at most 20 ms for the next interrupt. Each timeout fades the duty cycle by 1/12 of its value (`TAU_PWM_DECREMENT`), with a minimum step of 1 count, so LED2 goes from full brightness to off in about 2 seconds. When it reaches 0, the thread reads the IMU once more and sends that resting orientation to the BLE Thread, then waits indefinitely for the next motion interrupt.
+Every two samples (`IMU_SAMPLES_PER_PACKET`) complete a block. The thread gives the block the next sequence number, marks it as moving, overwrites `g_imu_buf` with it, and sets `BLE_IMU_EVENT` to request an advertising update. In steady motion, that is a new block about every 40 ms.
 
-[`imu.c`](src/imu.c) implements register reads and writes over IICA channel 1 (standard mode) with a 50 ms timeout (`IMU_IIC_TO`), plus the indirect MREG1 write sequence. Register addresses, settings, and tuning constants are defined in [`imu.h`](src/imu.h).
+While LED2 is lit, the thread waits at most 20 ms for the next interrupt. Each timeout fades the duty cycle by 1/12 of its value (`TAU_PWM_DECREMENT`), with a minimum step of 1 count, so LED2 goes from full brightness to off in about 2 seconds. When it reaches 0, the thread discards any half-filled block, reads the IMU once more, and sends a still block: the motion flag is cleared and both sample slots hold the resting orientation. It then waits indefinitely for the next motion interrupt.
+
+[`imu.c`](src/imu.c) implements register reads and writes over IICA channel 1 (standard mode), plus the indirect MREG1 write sequence. The IMU occasionally doesn't acknowledge its address, so sample reads check for errors: after a NACK, the driver waits 1 ms and returns an error, and a transfer that never finishes is aborted after 50 ms (`IMU_IIC_TO`). The thread retries a failed read once. If the retry also fails, it skips that sample while moving, or uses the last valid sample for a still block. Register addresses, settings, and tuning constants are defined in [`imu.h`](src/imu.h).
 
 ### BLE Thread
 
@@ -36,19 +38,23 @@ Advertising uses these settings:
 
 The board never accepts a connection, so no GATT services are used. The GATT callback tables are empty, and [`qe_ble_profile.c`](src/qe_ble_profile.c) holds only the minimal database stubs that the driver requires.
 
-In its main loop, the thread runs `R_BLE_Execute()` until the driver has no queued work, clears `g_ble_busy`, and waits on the event group for either GTL driver work (`BLE_EVENT_PATTERN`) or `BLE_IMU_EVENT`. On an IMU event, it stops advertising, copies the latest sample from `g_imu_buf` into the payload, reloads the advertising data, and restarts advertising. `R_BLE_GAP_StopAdv()` waits for the DA14531's confirmation, so this exchange runs entirely within the BLE Thread.
+In its main loop, the thread runs `R_BLE_Execute()` until the driver has no queued work, clears `g_ble_busy`, and waits on the event group for either GTL driver work (`BLE_EVENT_PATTERN`) or `BLE_IMU_EVENT`. On an IMU event, it copies the latest block (sequence number, motion flag, and both samples) from `g_imu_buf` into the payload, stops advertising, reloads the advertising data, and restarts advertising. `R_BLE_GAP_StopAdv()` waits for the DA14531's confirmation, so this exchange runs entirely within the BLE Thread.
 
 ### Advertising payload
 
-The 17-byte advertising payload is defined in [`ble_imu_app.h`](src/ble_imu_app.h) and `ble_thread_entry.c`. The DA14531 adds the Flags structure itself.
+The 26-byte advertising payload (payload v1) is defined in [`ble_imu_app.h`](src/ble_imu_app.h) and `ble_thread_entry.c`. The DA14531 adds the Flags structure itself.
 
-| Bytes | Content |
-|---|---|
-| `06 09 52 41 30 4C 31` | Complete Local Name: `RA0L1` |
-| `09 FF 36 00` | Manufacturer Specific Data, company ID `0x0036` (Renesas Electronics Corporation) |
-| `XL XH YL YH ZL ZH` | Latest X/Y/Z sample, signed 16-bit little-endian |
+| Offset | Bytes | Content |
+|---|---|---|
+| 0 | `06 09 52 41 30 4C 31` | Complete Local Name: `RA0L1` |
+| 7 | `12 FF 36 00` | Manufacturer Specific Data, company ID `0x0036` (Renesas Electronics Corporation) |
+| 11 | `01` | Payload version |
+| 12 | 1 byte | Sequence number: +1 for every new block, wrapping from 255 to 0 |
+| 13 | 1 byte | Motion flag. Bit 0: 1 = moving, 0 = resting. Bits 1–7 are reserved |
+| 14 | `XL XH YL YH ZL ZH` | Older X/Y/Z sample, signed 16-bit little-endian |
+| 20 | `XL XH YL YH ZL ZH` | Newer X/Y/Z sample, normally taken 20 ms later |
 
-At ±2 g, 16,384 counts equal 1 g, so a board lying flat reads about (0, 0, +16384), sent as `… 00 40` for Z. All six sample bytes are `0xFF` until the first motion sample is taken.
+At ±2 g, 16,384 counts equal 1 g, so a board lying flat reads about (0, 0, +16384), sent as `… 00 40` for Z. The sequence number lets a receiver tell a new block from a repeated advertisement and count the blocks it missed. Until the first block is ready, the sequence number, motion flag, and samples are all zero.
 
 ### Low-power operation
 
@@ -63,11 +69,11 @@ IRQ6 (the IMU's INT1) is the only Software Standby wake source. While the RA0L1 
 
 | Object | Capacity | Role |
 |---|---|---|
-| `g_imu_buf` | 1 × 6-byte item | Latest X/Y/Z sample, IMU Thread to BLE Thread (overwritten) |
+| `g_imu_buf` | 1 × 14-byte item | Latest block (`imu_ble_packet_t`), IMU Thread to BLE Thread (overwritten) |
 | `g_ble_event_group_handle` | Event group | GTL driver work bits (`0x0A0A`) and the IMU update bit (`0x1001`) |
 | `g_imu_busy`, `g_ble_busy` | Flags | Block Software Standby while either thread needs its peripherals |
 
-Both application threads have 1,024-byte stacks and priority 1. FreeRTOS uses heap_4 with a 2,048-byte heap, and the GTL driver reserves a 4,224-byte message pool. The reference Debug build's RAM sections total 15,428 bytes, about 94% of SRAM, and its code flash use is about 48.3 KB of 64 KB, including the 15,388-byte DA14531 firmware image. These figures describe the linked layout, not measured runtime stack or heap usage.
+Both application threads have 1,024-byte stacks and priority 1. FreeRTOS uses heap_4 with a 2,048-byte heap, and the GTL driver reserves a 4,224-byte message pool. The reference Debug build's RAM sections total 15,436 bytes, about 94% of SRAM, and its code flash use is about 48.6 KB of 64 KB, including the 15,388-byte DA14531 firmware image. These figures describe the linked layout, not measured runtime stack or heap usage.
 
 ## Project setup and configuration
 
@@ -155,18 +161,21 @@ This project's `.vscode/settings.json` sets `"cmake.useCMakePresets"` to `"never
 
 ### RA0L1 Motion Viewer
 
-[`gui_script`](gui_script) contains the RA0L1 Motion Viewer, a Python desktop app built with bleak, PySide6, and pyqtgraph. It scans for the board's advertisements without connecting, decodes each X/Y/Z sample, and shows:
+[`gui_script`](gui_script) contains the RA0L1 Motion Viewer, a Python desktop app built with bleak, PySide6, and pyqtgraph. It scans for the board's advertisements without connecting, decodes each block, and shows:
 
 - live X, Y, Z, and |a| readouts in g, with a **CLIP** badge at the ±2 g limit;
-- a rolling plot with a selectable time window, pause, and pan/zoom;
-- the motion state (**In motion** or **Still**) and the signal state (**Receiving** or **No signal**), with RSSI and packet rate in the status bar;
-- CSV recording of every received advertisement.
+- a rolling plot with a selectable time window, pause, and pan/zoom, where dashed lines hold the resting values while the board is still;
+- the motion state reported by the board (**In motion** or **Still**) and the signal state (**Receiving** or **No signal**);
+- RSSI, packet rate, and the share of the board's blocks that the PC heard, in the status bar;
+- CSV recording of every received advertisement, with repeats marked.
+
+It also still decodes the 6-byte payload of the earlier v0 firmware.
 
 It runs on Windows either as `gui_script\release\RA0L1 Motion Viewer.exe` or with Python 3.11 or newer. From the `gui_script` folder, after the one-time setup:
 
 ```powershell
 .venv\Scripts\python app.py          # listen for the board
-.venv\Scripts\python app.py --sim    # simulated board, no hardware needed
+.venv\Scripts\python app.py --sim    # simulated board (payload v1), no hardware needed
 ```
 
 See [`gui_script/GUI_README.md`](gui_script/GUI_README.md) for setup, all options, the CSV format, the console scanner, tests, and rebuilding the .exe.
@@ -175,6 +184,6 @@ See [`gui_script/GUI_README.md`](gui_script/GUI_README.md) for setup, all option
 
 ### Verify the application
 
-With the debugger disconnected, move the board: LED2 brightens with motion and fades out about 2 seconds after it stops. The viewer should show **Receiving** within a few seconds, about (0, 0, +1 g) with the board lying flat, **In motion** while it moves, and **Still (Software Standby)** once it settles. Windows typically receives only one or two advertisements per second, so expect a point or two per second on the plot.
+With the debugger disconnected, move the board: LED2 brightens with motion and fades out about 2 seconds after it stops. The viewer should show **Receiving** within a few seconds, about (0, 0, +1 g) with the board lying flat, **In motion** while it moves and until LED2 has faded, and then **Still (Software Standby)**. Windows only picks up some of the advertisements, so expect about four blocks (eight points) per second on the plot while the board moves, and about one advertisement per second while it is still.
 
 If nothing is received, check that the DA14531 Pmod is seated on J19 as shown above and that Bluetooth is turned on; `gui_script/tools/scan_console.py` lists every advertisement it receives. Very slow tilts stay below the 50 mg wake-on-motion threshold and don't wake the board.

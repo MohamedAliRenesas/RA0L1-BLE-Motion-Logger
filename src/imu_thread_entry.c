@@ -1,14 +1,14 @@
 /*
  *  File Name    : imu_thread_entry.c
- *  Description  : C source file containing the IMU Thread, wake-on-motion setup, motion-based LED fade, motion IRQ callback, and LPM Idle Hook
+ *  Description  : C source file containing the IMU Thread, which configures wake-on-motion, reads X/Y/Z samples
+ *                 with one retry on IIC failure, fades the LED based on motion, and packs samples into payload v1
+ *                 blocks for the BLE Thread. Also contains the motion IRQ callback and the LPM Idle Hook
  *  Creation Date: 2025-11-25
  *  Author: Mohamed Ali	<mohamed.ali.zg@renesas.com>
  */
 #include "imu_thread.h"
 #include "imu.h"
 #include "ble_imu_app.h"
-#include "r_tau_pwm.h"
-#include <stdint.h>
 #include <stdlib.h>
 
 /* IMU Thread busy flag. True on init to avoid premature LPM entry */
@@ -18,10 +18,13 @@ extern TaskHandle_t imu_thread; // IMU Thread handle
 /* IMU Thread entry function */
 void imu_thread_entry(void *pvParameters) {
 	FSP_PARAMETER_NOT_USED(pvParameters);
+	fsp_err_t err;
+	imu_ble_packet_t packet = { 0 }; // IMU struct used in BLE advertising
+	uint8_t sample_index = 0; // Index of IMU sample slot
+	uint8_t seq = 1; // Indicates current IMU block
 	int16_t accel_data[IMU_BUF_LEN] = { 0 }; // Current accelerometer data buffer
 	int16_t accel_prev[IMU_BUF_LEN] = { 0 }; // Previous accelerometer data buffer
 	bool prev_valid = false; // Validity flag for accel_prev
-	uint8_t irq_count = 0; // Records count of IMU samples
 	uint32_t motion_level = 0; // Motion-based PWM duty cycle counts
 	int32_t accel_diff = 0; // Stores difference of current and previous accel samples
 	uint32_t accel_total = 0; // Stores total sample difference used for PWM step calculation
@@ -55,7 +58,7 @@ void imu_thread_entry(void *pvParameters) {
 	g_imu_busy = false; // Clear flag to allow for Idle Hook LPM entry
 
 	while (1) {
-		g_imu_busy = (motion_level > 0); // Prevent LPM entry while LED is on
+		g_imu_busy = (motion_level > IMU_RESTING); // Prevent LPM entry while LED is on
 
 		/* Set motion IRQ timeout based on LED status */
 		if (g_imu_busy) {
@@ -74,25 +77,53 @@ void imu_thread_entry(void *pvParameters) {
 			}
 
 			motion_level -= decrement; // Decrement duty cycle count
-			if (motion_level == 0) { // Board is now resting
+			if (motion_level == IMU_RESTING) { // Board is now resting
 				prev_valid = false; // Last accelerometer sample is now stale
+				sample_index = 0; // Reset sample index for future motion samples
 
 				/* Motion has ended so advertise resting X/Y/Z orientation */
 				if (g_ble_stack_ready) {
-					imu_reg_read(ACCEL_X1, (uint8_t *) accel_data, sizeof(accel_data)); // Read X/Y/Z accelerometer data registers
-					xQueueOverwrite(g_imu_buf, &accel_data); // Update shared buffer with resting IMU data
+					err = imu_reg_read(ACCEL_X1, (uint8_t *) accel_data, sizeof(accel_data)); // Read X/Y/Z accelerometer data registers
+
+					/* Retry once if register read failed/IMU NACKed */
+					if (err != FSP_SUCCESS) {
+						err = imu_reg_read(ACCEL_X1, (uint8_t *) accel_data, sizeof(accel_data)); // Retry IIC read
+						if (err != FSP_SUCCESS) { // Retry failed again
+							memcpy(accel_data, accel_prev, sizeof(accel_data)); // Advertise latest valid data
+						}
+					}
+
+					/* Fill entire IMU block with resting sample to avoid advertising stale data */
+					memcpy(packet.samples[0], accel_data, sizeof(accel_data));
+					memcpy(packet.samples[1], accel_data, sizeof(accel_data));
+					packet.motion = IMU_RESTING; // Set resting flag
+					packet.seq = seq++; // Increment new IMU block counter
+
+					/* Overwrite queue and advertise */
+					xQueueOverwrite(g_imu_buf, &packet); // Update shared queue with resting IMU block
 					xEventGroupSetBits(g_ble_event_group_handle, BLE_IMU_EVENT); // Set event bits for BLE Thread
-					irq_count = 0; // Reset IRQ count
 				}
 			}
-
 			/* Update duty cycle and branch to top of loop */
 			R_TAU_PWM_DutyCycleSet(&g_timer_pwm_ctrl, motion_level, TAU_PWM_IO_PIN_CHANNEL_2);
 			continue;
 		}
 
-		irq_count++; // Increment IRQ count
-		imu_reg_read(ACCEL_X1, (uint8_t *) accel_data, sizeof(accel_data)); // Read X/Y/Z accelerometer data registers
+		err = imu_reg_read(ACCEL_X1, (uint8_t *) accel_data, sizeof(accel_data)); // Read X/Y/Z accelerometer data registers
+
+		/* Retry once if register read failed/IMU NACKed */
+		if (err != FSP_SUCCESS) {
+			err = imu_reg_read(ACCEL_X1, (uint8_t *) accel_data, sizeof(accel_data)); // Retry IIC read
+			if (err != FSP_SUCCESS) { // Retry failed again
+				continue; // Discard this iteration of the loop
+			}
+		}
+		if (prev_valid) { // Prevents stale data from causing fake motion spike
+			memcpy(packet.samples[sample_index], accel_data, sizeof(accel_data)); // Copy accelerometer sample into block
+			sample_index++; // Increment IMU sample counter
+		}
+
+		/* Now calculate LED fade duty cycle */
 		accel_total = 0; // Reset total data difference
 
 		/* Loop calculates total difference of X/Y/Z samples */
@@ -104,20 +135,27 @@ void imu_thread_entry(void *pvParameters) {
 
 		uint16_t accel_step = (uint16_t) (accel_total / TAU_PWM_STEP); // Calculate duty step increase
 		motion_level += accel_step; // Increment duty cycle
-
 		if (!prev_valid) { // Ignore stale data
-			motion_level = 0;
+			motion_level = IMU_RESTING;
 		} else if (motion_level > TAU_MAX_COUNT) { // Clamp max duty value
 			motion_level = TAU_MAX_COUNT;
 		}
 		prev_valid = true; // Previous accelerometer data is now valid
+
 		/* Update duty cycle based on motion intensity */
 		R_TAU_PWM_DutyCycleSet(&g_timer_pwm_ctrl, motion_level, TAU_PWM_IO_PIN_CHANNEL_2);
 
-		xQueueOverwrite(g_imu_buf, &accel_data); // Update shared buffer with latest IMU data
-		if ((g_ble_stack_ready) && !(irq_count % IMU_ADV_INT)) { // Set BLE event bits every IMU_ADV_INT
-			xEventGroupSetBits(g_ble_event_group_handle, BLE_IMU_EVENT); // Set event bits for BLE Thread
-			irq_count = 0; // Reset IRQ count
+		/* Transition to advertising IMU samples */
+		if (sample_index == IMU_SAMPLES_PER_PACKET) { // IMU block has been filled
+			packet.seq = seq++; // Increment new IMU block counter
+			packet.motion = IMU_MOVING; // Set moving flag
+
+			/* Overwrite queue and advertise */
+			xQueueOverwrite(g_imu_buf, &packet); // Update shared queue with latest IMU block
+			if (g_ble_stack_ready) { // Ensure stack is initialized
+				xEventGroupSetBits(g_ble_event_group_handle, BLE_IMU_EVENT); // Set event bits for BLE Thread
+			}
+			sample_index = 0; // Reset index for filling new data
 		}
 	}
 }

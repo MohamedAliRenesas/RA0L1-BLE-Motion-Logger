@@ -10,13 +10,19 @@ from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import QLabel, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from ra0l1_viewer.csv_logger import CsvLogger, new_log_path
-from ra0l1_viewer.models import AccelBuffer, LinkStats, MotionTracker
+from ra0l1_viewer.models import AccelBuffer, AccelFeed, LinkStats, MotionTracker
 from ra0l1_viewer.protocol import AccelPacket, Advert, NoDataPacket
 from ra0l1_viewer.ui import theme
 from ra0l1_viewer.ui.accel_view import AccelView
 from ra0l1_viewer.ui.header import HeaderBar
 
 FRAME_MS = 33  # ~30 Hz redraw
+BLOCKS_TOOLTIP = (
+    "Payload v1: how many different blocks (two samples each) the PC has heard, and\n"
+    "what share that is of all the blocks the board sent, going by their sequence\n"
+    "numbers. The board replaces a block every 40 ms while moving, so Windows\n"
+    "misses most of them (about 1 in 6 is heard)."
+)
 
 
 class MainWindow(QMainWindow):
@@ -34,10 +40,8 @@ class MainWindow(QMainWindow):
         self._source = source
         self._source_state = "starting"
         self._source_detail = ""
-        self._waiting_for_imu = False  # board sends the all-0xFF placeholder
+        self._waiting_for_imu = False  # board sends the boot placeholder
         self._unknown_payloads = 0
-        self._last_point_t: float | None = None
-        self._break_next = False  # start a new line segment at the next point
 
         self._log_dir = log_dir
         self._logger: CsvLogger | None = None
@@ -45,12 +49,13 @@ class MainWindow(QMainWindow):
 
         self.buffer = AccelBuffer()
         self.stats = LinkStats()
+        self.feed = AccelFeed(self.buffer, self.stats.timeout)  # fills the buffer
         self.motion = MotionTracker()
 
         # Header on top, plot view below. Margins live here (the view has none)
         # so the header and the readout tiles line up.
         self.header = HeaderBar()
-        self.accel_view = AccelView(self.buffer)
+        self.accel_view = AccelView(self.feed)
         central = QWidget()
         column = QVBoxLayout(central)
         column.setContentsMargins(12, 12, 12, 6)
@@ -75,11 +80,13 @@ class MainWindow(QMainWindow):
         self._rate_label = QLabel()
         self._age_label = QLabel()
         self._version_label = QLabel()
+        self._blocks_label = QLabel()
+        self._blocks_label.setToolTip(BLOCKS_TOOLTIP)
         self._log_label = QLabel()
         bar = self.statusBar()
         bar.setSizeGripEnabled(False)
         for label in (self._state_label, self._rssi_label, self._rate_label,
-                      self._age_label, self._version_label, self._log_label):
+                      self._age_label, self._version_label, self._blocks_label, self._log_label):
             bar.addWidget(label)
         bar.addPermanentWidget(QLabel(source_name))
         self._state_color = ""
@@ -107,24 +114,13 @@ class MainWindow(QMainWindow):
         if isinstance(payload, AccelPacket):
             version = payload.version
             self._waiting_for_imu = False
-            times = payload.sample_times(adv.t)
-            # Don't join this point to the previous one if the signal was lost
-            # for longer than the "no signal" timeout, or the board restarted.
-            # (v1: also break when seq_delta(prev_seq, seq) > 1.)
-            gap = self._break_next or (
-                self._last_point_t is not None and times[0] - self._last_point_t > self.stats.timeout
-            )
-            for i, (t, sample) in enumerate(zip(times, payload.samples)):
-                gx, gy, gz = sample.g
-                self.buffer.append(t, gx, gy, gz, clipped=sample.clipped, gap_before=(gap and i == 0))
-            self._last_point_t = times[-1]
-            self._break_next = False
         elif isinstance(payload, NoDataPacket):
             version = payload.version
             self._waiting_for_imu = True
-            self._break_next = True  # placeholder = board (re)started
         else:
             self._unknown_payloads += 1
+        # A repeated v1 block adds no points, but still counts for everything else.
+        self.feed.update(adv)
         self.stats.record(adv.t, adv.rssi, version)
         self.motion.update(adv)
 
@@ -201,6 +197,9 @@ class MainWindow(QMainWindow):
         if self._unknown_payloads:
             version_text += f" ({self._unknown_payloads} unknown)"
         self._version_label.setText(version_text)
+        heard, sent = self.feed.blocks_heard, self.feed.blocks_sent
+        self._blocks_label.setText(f"blocks: {heard} heard, {heard / sent:.0%}" if sent else "")
+        self._blocks_label.setVisible(sent > 0)  # v0 has no block counter
 
         if self._logger is not None:
             log_text, log_color = f"● REC {self._logger.path.name} · {self._logger.rows} rows", theme.ERROR

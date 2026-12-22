@@ -1,4 +1,5 @@
-"""Data models for the GUI: accel ring buffer, link statistics, motion state.
+"""Data models for the GUI: accel ring buffer and what goes into it, link statistics,
+motion state.
 
 No Qt imports, so these are unit-tested directly.
 """
@@ -10,9 +11,11 @@ from typing import NamedTuple
 
 import numpy as np
 
-from ra0l1_viewer.protocol import AccelPacket, Advert, NoDataPacket
+from ra0l1_viewer.protocol import V1_RATE_HZ, AccelPacket, Advert, NoDataPacket, seq_delta
 
 NO_CLIP = (False, False, False)
+BLOCK_S = 2 / V1_RATE_HZ  # v1: two samples per block, so blocks are at least this far apart
+MIN_STEP_S = 0.001  # smallest time between two points in the buffer
 
 
 class Point(NamedTuple):
@@ -37,8 +40,9 @@ class BufferView(NamedTuple):
 class AccelBuffer:
     """Fixed-capacity ring buffer of accel points.
 
-    Points must be appended in time order (arrival time is monotonic). When full,
-    the oldest point is overwritten. Capacity 4096 holds 60 s even at 50 Hz.
+    Points must be appended in time order, each one later than the last (AccelFeed
+    takes care of that). When full, the oldest point is overwritten. Capacity 4096
+    holds 60 s even at 50 Hz.
     """
 
     def __init__(self, capacity: int = 4096):
@@ -113,6 +117,134 @@ def connect_mask(gap_before: np.ndarray) -> np.ndarray:
     return connect
 
 
+class Hold(NamedTuple):
+    """A time while the board was still, so its resting sample stayed valid."""
+
+    t0: float
+    t1: float
+    xyz: tuple[float, float, float]  # g
+
+
+def blocks_advanced(prev_seq: int, seq: int, silence_s: float) -> int | None:
+    """Blocks the board moved on between two different v1 blocks, or None if unclear.
+
+    seq repeats every 256 blocks, about 10 s of steady motion. silence_s is the time
+    since the previous block was last heard: after a longer silence than that, whole
+    turns may have been missed. If seq moved on further than the board could have sent
+    in that time, the board has restarted.
+    """
+    step = seq_delta(prev_seq, seq) or 256  # different block, same seq: a full turn
+    if silence_s >= 256 * BLOCK_S:
+        return None
+    if step > 1.25 * silence_s / BLOCK_S + 10:  # margin for clock and arrival jitter
+        return None
+    return step
+
+
+class AccelFeed:
+    """Decides what each advert adds to the plot.
+
+    v1:
+      - A block heard again adds nothing. Repeats are found by comparing all the bytes,
+        because seq comes round again after 256 blocks.
+      - While the board is still there are no new points. The resting sample is held
+        instead: see holds().
+      - A seq jump is normal (the PC misses most blocks), so it never breaks the line.
+        It's only counted, in blocks_sent.
+    v0:
+      - Every advert adds a point, repeats included: that is what draws the flat line
+        while the board is still.
+
+    The line breaks after a silence longer than `timeout`, when a placeholder shows
+    that the board restarted, and at the end of a hold.
+    """
+
+    def __init__(self, buffer: AccelBuffer, timeout: float):
+        self.buffer = buffer
+        self.timeout = timeout
+        self.blocks_heard = 0  # v1: different blocks heard
+        self.blocks_sent = 0  # v1: blocks the board sent meanwhile, going by seq
+        self._last_raw: bytes | None = None
+        self._last_seq: int | None = None
+        self._last_heard_t: float | None = None  # repeats and placeholders included
+        self._break_next = False  # start a new line segment at the next point
+        self._rest: Point | None = None  # the resting point being held now
+        self._holds: deque[Hold] = deque(maxlen=256)  # finished ones
+
+    def update(self, adv: Advert) -> bool:
+        """Process one advert. Returns True if it added points to the buffer."""
+        payload = adv.payload
+        if isinstance(payload, NoDataPacket):  # the board (re)started
+            self._end_hold(self._last_heard_t)
+            self._break_next = True
+            self._last_raw, self._last_seq = adv.raw, 0  # its first v1 block is seq 1
+            self._last_heard_t = adv.t
+            return False
+        if not isinstance(payload, AccelPacket):
+            return False
+
+        last_heard, self._last_heard_t = self._last_heard_t, adv.t
+        if payload.seq is not None:
+            if adv.raw == self._last_raw:
+                return False
+            self._count_block(payload.seq, last_heard, adv.t)
+        self._last_raw, self._last_seq = adv.raw, payload.seq
+
+        times = self._after_latest(payload.sample_times(adv.t))
+        lost = last_heard is not None and adv.t - last_heard > self.timeout
+        gap = lost or self._break_next or self._rest is not None
+        self._end_hold(last_heard if lost else times[0])
+        self._break_next = False
+        for i, (t, sample) in enumerate(zip(times, payload.samples)):
+            self.buffer.append(t, *sample.g, clipped=sample.clipped, gap_before=(gap and i == 0))
+        if payload.moving is False:  # not v0, where it is None
+            self._rest = self.buffer.latest()
+        return True
+
+    def holds(self, now: float) -> list[Hold]:
+        """Times when the board was still, oldest first.
+
+        The latest one runs up to now while adverts keep arriving. Once the signal is
+        lost, it goes back to the last advert heard: after that we don't know. If the
+        same block is heard again later, the board can't have moved in between, so the
+        hold carries on.
+        """
+        holds = list(self._holds)
+        if self._rest is not None:
+            end = now if now - self._last_heard_t <= self.timeout else self._last_heard_t
+            if end > self._rest.t:
+                holds.append(self._hold_until(end))
+        return holds
+
+    def _count_block(self, seq: int, last_heard: float | None, t: float) -> None:
+        step = None
+        if self._last_seq is not None:
+            step = blocks_advanced(self._last_seq, seq, t - last_heard)
+        self.blocks_heard += 1
+        self.blocks_sent += 1 if step is None else step
+
+    def _after_latest(self, times: list[float]) -> list[float]:
+        """Shift a block's times forward if they'd land on or before the latest point.
+
+        Times are estimated from arrival, so two blocks that arrive close together
+        could overlap. The plot needs strictly increasing times.
+        """
+        latest = self.buffer.latest()
+        if latest is None or times[0] > latest.t:
+            return times
+        shift = latest.t + MIN_STEP_S - times[0]
+        return [t + shift for t in times]
+
+    def _hold_until(self, end: float) -> Hold:
+        p = self._rest
+        return Hold(p.t, end, (p.x, p.y, p.z))
+
+    def _end_hold(self, end: float) -> None:
+        if self._rest is not None and end > self._rest.t:
+            self._holds.append(self._hold_until(end))
+        self._rest = None
+
+
 class LinkStats:
     """Tracks what the status bar shows: state, packet rate, age, RSSI, version."""
 
@@ -164,9 +296,14 @@ class LinkStats:
 
 
 class MotionTracker:
-    """Infers whether the board is moving from the v0 payload stream.
+    """Tells whether the board is moving.
 
-    The firmware only updates the payload when the IMU's wake-on-motion
+    v1 says so itself: bit 0 of the motion byte in the latest block. The firmware keeps it
+    set until the LED has faded, so MOVING lasts up to about 2 s after the last motion.
+
+    v0 doesn't say, so it is inferred from the payload stream, as follows.
+
+    The v0 firmware only updates the payload when the IMU's wake-on-motion
     interrupt fires, so a repeating payload means no new samples: the board is
     still and the RA0L1 is in Software Standby (the DA14531 keeps advertising on
     its own). When the LED fade ends (up to ~2 s after the last motion), the
@@ -182,10 +319,8 @@ class MotionTracker:
     heard during the LED fade shows STILL briefly, then the resting advert flips
     it to MOVING for one advert before STILL again.
 
-    Limits: a slow tilt (< 50 mg change between 20 ms samples) never wakes the
-    IMU, so it reads as still, exactly as the firmware sees it. For v1: if the
-    firmware sends new samples while still, a payload change no longer means
-    motion and this needs a variance check instead.
+    Limits (v0 and v1): a slow tilt (< 50 mg change between 20 ms samples) never
+    wakes the IMU, so it reads as still, exactly as the firmware sees it.
     """
 
     UNKNOWN = "unknown"
@@ -207,6 +342,9 @@ class MotionTracker:
             return
         if not isinstance(payload, AccelPacket):
             return  # unknown format: no information
+        if payload.moving is not None:  # v1
+            self.state = self.MOVING if payload.moving else self.STILL
+            return
         if self._last_raw is None:
             self._last_raw = adv.raw  # first sample: nothing to compare yet
             return

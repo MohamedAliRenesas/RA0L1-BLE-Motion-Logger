@@ -6,7 +6,15 @@ from datetime import datetime
 import pytest
 
 from ra0l1_viewer.csv_logger import HEADER, CsvLogger, new_log_path
-from ra0l1_viewer.protocol import COMPANY_ID, AccelPacket, AccelSample, Advert, UnknownPacket, parse_advert
+from ra0l1_viewer.protocol import (
+    COMPANY_ID,
+    AccelPacket,
+    AccelSample,
+    Advert,
+    UnknownPacket,
+    encode_v1,
+    parse_advert,
+)
 
 
 def advert(raw_hex: str, t: float, rssi: int | None = -50) -> Advert:
@@ -89,6 +97,97 @@ def test_multi_sample_packet_one_row_per_sample(tmp_path):
     rows = read_rows(path)
     assert [r["t_s"] for r in rows] == ["9.960", "10.000"]
 
+
+# --- v1 --------------------------------------------------------------------
+
+# Payloads captured from the real board.
+V1_MOVING = "01 26 01 de 06 7c ff c6 42 ba 01 34 01 fc 3f"
+V1_STILL = "01 27 00 64 01 c2 fe c6 40 64 01 c2 fe c6 40"
+
+
+def test_new_columns_are_last():
+    # Existing column positions must not move.
+    assert HEADER[:13] == ["pc_time", "t_s", "rssi_dbm", "version", "kind", "raw_hex",
+                           "x", "y", "z", "x_g", "y_g", "z_g", "clipped"]
+    assert HEADER[13:] == ["seq", "motion", "new_block"]
+
+
+def test_v1_moving_block_logs_two_rows(tmp_path):
+    path = tmp_path / "log.csv"
+    with CsvLogger(path, t0=0.0) as log:
+        log.write(advert(V1_MOVING, t=10.0))
+        assert log.rows == 2
+    older, newer = read_rows(path)
+    assert (older["t_s"], newer["t_s"]) == ("9.980", "10.000")
+    assert (older["x"], older["y"], older["z"]) == ("1758", "-132", "17094")
+    assert (newer["x"], newer["y"], newer["z"]) == ("442", "308", "16380")
+    for row in (older, newer):
+        assert (row["version"], row["kind"], row["raw_hex"]) == ("1", "accel", V1_MOVING)
+        assert (row["seq"], row["motion"], row["new_block"]) == ("38", "1", "1")
+
+
+def test_v1_still_block_logs_one_row(tmp_path):
+    path = tmp_path / "log.csv"
+    with CsvLogger(path, t0=0.0) as log:
+        log.write(advert(V1_STILL, t=12.0))
+    (row,) = read_rows(path)
+    assert (row["t_s"], row["x"], row["y"], row["z"]) == ("12.000", "356", "-318", "16582")
+    assert (row["seq"], row["motion"], row["new_block"]) == ("39", "0", "1")
+
+
+def test_v1_repeats_are_logged_and_marked(tmp_path):
+    path = tmp_path / "log.csv"
+    with CsvLogger(path, t0=0.0) as log:
+        for raw, t in [(V1_MOVING, 1.0), (V1_MOVING, 1.8), (V1_STILL, 3.0), (V1_STILL, 3.8), (V1_STILL, 4.6)]:
+            log.write(advert(raw, t=t))
+    rows = read_rows(path)
+    assert [(r["seq"], r["new_block"]) for r in rows] == [
+        ("38", "1"), ("38", "1"), ("38", "0"), ("38", "0"), ("39", "1"), ("39", "0"), ("39", "0")]
+
+
+def test_v1_same_seq_with_other_samples_is_new(tmp_path):
+    path = tmp_path / "log.csv"
+    with CsvLogger(path, t0=0.0) as log:
+        log.write(advert(encode_v1(9, 0, (0, 0, 16000)).hex(), t=0.0))
+        log.write(advert(encode_v1(9, 0, (0, 0, 17000)).hex(), t=10.3))
+    assert [r["new_block"] for r in read_rows(path)] == ["1", "1"]
+
+
+def test_v1_new_block_starts_over_in_each_file(tmp_path):
+    # Recording again during the same rest: the resting row is new to that file.
+    for name in ("a.csv", "b.csv"):
+        with CsvLogger(tmp_path / name, t0=0.0) as log:
+            log.write(advert(V1_STILL, t=1.0))
+        assert [r["new_block"] for r in read_rows(tmp_path / name)] == ["1"]
+
+
+def test_v1_reserved_motion_bits_are_logged(tmp_path):
+    path = tmp_path / "log.csv"
+    with CsvLogger(path, t0=0.0) as log:
+        log.write(advert(encode_v1(5, 0xFE, (0, 0, 16384)).hex(), t=0.0))
+    (row,) = read_rows(path)
+    assert row["motion"] == "254"
+
+
+def test_v1_placeholder_row(tmp_path):
+    path = tmp_path / "log.csv"
+    with CsvLogger(path, t0=0.0) as log:
+        log.write(advert("01 00 00" + " 00" * 12, t=1.0))
+    (row,) = read_rows(path)
+    assert (row["version"], row["kind"], row["x"]) == ("1", "no_data", "")
+    assert (row["seq"], row["motion"], row["new_block"]) == ("", "", "")
+
+
+def test_v0_and_unknown_leave_the_v1_columns_empty(tmp_path):
+    path = tmp_path / "log.csv"
+    with CsvLogger(path, t0=0.0) as log:
+        log.write(advert("00 00 00 00 00 40", t=1.0))
+        log.write(advert("01 02 05", t=2.0))
+    for row in read_rows(path):
+        assert (row["seq"], row["motion"], row["new_block"]) == ("", "", "")
+
+
+# --- the file --------------------------------------------------------------
 
 def test_never_overwrites(tmp_path):
     path = tmp_path / "log.csv"

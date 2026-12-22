@@ -47,7 +47,7 @@ const ioport_instance_t g_ioport =
 QueueHandle_t g_imu_buf;
                 #if 1
                 StaticQueue_t g_imu_buf_memory;
-                uint8_t g_imu_buf_queue_memory[6 * 1];
+                uint8_t g_imu_buf_queue_memory[14 * 1];
                 #endif
                 void rtos_startup_err_callback(void * p_instance, void * p_data);
 void g_common_init(void) {
@@ -58,7 +58,7 @@ g_imu_buf =
                 xQueueCreate(
                 #endif
                 1,
-                6
+                14
                 #if 1
                 , &g_imu_buf_queue_memory[0],
                 &g_imu_buf_memory

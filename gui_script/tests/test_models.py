@@ -3,8 +3,17 @@
 import numpy as np
 import pytest
 
-from ra0l1_viewer.models import AccelBuffer, LinkStats, MotionTracker, Point, connect_mask
-from ra0l1_viewer.protocol import COMPANY_ID, parse_advert
+from ra0l1_viewer.models import (
+    AccelBuffer,
+    AccelFeed,
+    Hold,
+    LinkStats,
+    MotionTracker,
+    Point,
+    blocks_advanced,
+    connect_mask,
+)
+from ra0l1_viewer.protocol import COMPANY_ID, V1_PLACEHOLDER, encode_v1, parse_advert
 
 
 # --- AccelBuffer -----------------------------------------------------------
@@ -317,3 +326,238 @@ def test_motion_unknown_payload_ignored():
     m.update(adv(SAMPLE_B, 0.5))
     m.update(adv("01 02 05", 9.0))
     assert m.state == MotionTracker.MOVING
+
+
+# --- MotionTracker, v1 (from the motion byte) ------------------------------
+
+def moving(seq: int, t: float, z: int = 16384):
+    """A v1 moving block; its two samples differ slightly."""
+    return adv(encode_v1(seq, 1, (0, 0, z), (100, 0, z)).hex(), t)
+
+
+def still(seq: int, t: float, z: int = 16384):
+    return adv(encode_v1(seq, 0, (0, 0, z)).hex(), t)
+
+
+def placeholder(t: float):
+    return adv(V1_PLACEHOLDER.hex(), t)
+
+
+def test_motion_v1_follows_the_motion_byte():
+    m = MotionTracker()
+    m.update(placeholder(0.0))
+    assert m.state == MotionTracker.STILL
+    m.update(moving(1, 1.0))
+    assert m.state == MotionTracker.MOVING
+    m.update(moving(1, 2.9))  # LED fade: the last moving block repeats
+    assert m.state == MotionTracker.MOVING
+    m.update(still(2, 3.0))  # no 1 s wait, unlike v0
+    assert m.state == MotionTracker.STILL
+    m.update(still(3, 4.0))  # small bump: new still block, the payload changed
+    assert m.state == MotionTracker.STILL
+
+
+def test_motion_v1_known_from_the_first_advert():
+    m = MotionTracker()
+    m.update(moving(7, 0.0))
+    assert m.state == MotionTracker.MOVING
+
+
+def test_motion_v1_ignores_reserved_bits():
+    m = MotionTracker()
+    m.update(adv(encode_v1(5, 0xFE, (0, 0, 16384)).hex(), 0.0))
+    assert m.state == MotionTracker.STILL
+    m.update(adv(encode_v1(6, 0xFF, (0, 0, 16384)).hex(), 1.0))
+    assert m.state == MotionTracker.MOVING
+
+
+# --- blocks_advanced -------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "prev, seq, silence, expected",
+    [
+        (10, 11, 0.04, 1),
+        (254, 1, 0.12, 3),  # across the wrap
+        (58, 62, 2.7, 4),  # fewer than the time allows: the board was mostly still
+        (7, 7, 10.2, 256),  # same seq, different block: a full turn
+        (7, 7, 1.0, None),  # the same, but too soon for a full turn: restarted
+        (200, 3, 1.0, None),  # 59 blocks in 1 s is impossible: restarted
+        (10, 14, 10.24, None),  # may have gone round more than once
+    ],
+)
+def test_blocks_advanced(prev, seq, silence, expected):
+    assert blocks_advanced(prev, seq, silence) == expected
+
+
+# --- AccelFeed -------------------------------------------------------------
+
+def feed_of(*adverts) -> AccelFeed:
+    feed = AccelFeed(AccelBuffer(64), timeout=5.0)
+    for a in adverts:
+        feed.update(a)
+    return feed
+
+
+def times(feed: AccelFeed) -> list[float]:
+    return feed.buffer.view().t.tolist()
+
+
+def gaps(feed: AccelFeed) -> list[bool]:
+    return feed.buffer.view().gap_before.tolist()
+
+
+def test_feed_moving_block_adds_two_points_20_ms_apart():
+    feed = feed_of(moving(1, 10.0))
+    assert times(feed) == pytest.approx([9.98, 10.0])
+
+
+def test_feed_still_block_adds_one_point():
+    feed = feed_of(still(1, 10.0))
+    assert times(feed) == [10.0]
+
+
+def test_feed_repeated_block_adds_nothing():
+    feed = feed_of()
+    assert feed.update(moving(1, 10.0)) is True
+    assert feed.update(moving(1, 10.2)) is False
+    assert feed.update(still(2, 12.0)) is True
+    assert feed.update(still(2, 12.2)) is False
+    assert feed.update(still(2, 13.0)) is False
+    assert times(feed) == pytest.approx([9.98, 10.0, 12.0])
+    assert feed.blocks_heard == 2
+
+
+def test_feed_same_seq_with_other_samples_is_a_new_block():
+    feed = feed_of(moving(9, 0.0, z=16000), moving(9, 10.24, z=17000))
+    assert len(feed.buffer) == 4
+    assert feed.blocks_heard == 2
+
+
+def test_feed_v0_repeats_still_add_points():
+    feed = feed_of(adv(SAMPLE_A, 1.0), adv(SAMPLE_A, 1.8), adv(SAMPLE_A, 2.6))
+    assert times(feed) == [1.0, 1.8, 2.6]
+    assert feed.holds(2.7) == []
+    assert (feed.blocks_heard, feed.blocks_sent) == (0, 0)
+
+
+def test_feed_counts_missed_blocks():
+    feed = feed_of(placeholder(0.0), moving(4, 0.12), moving(7, 0.47), moving(7, 1.3), still(8, 2.47))
+    assert (feed.blocks_heard, feed.blocks_sent) == (3, 8)
+
+
+def test_feed_restart_or_long_silence_is_not_counted_as_missed():
+    feed = feed_of(moving(200, 0.0), moving(3, 1.0))
+    assert (feed.blocks_heard, feed.blocks_sent) == (2, 2)
+    feed = feed_of(moving(10, 0.0), moving(90, 30.0))
+    assert (feed.blocks_heard, feed.blocks_sent) == (2, 2)
+
+
+def test_feed_times_strictly_increase():
+    # Blocks that arrive at almost the same time would overlap by 20 ms.
+    feed = feed_of(moving(1, 1.0), moving(2, 1.005), moving(3, 1.005), still(4, 1.006), moving(5, 1.2))
+    t = np.array(times(feed))
+    assert len(t) == 9
+    assert (np.diff(t) > 0).all()
+    assert t[-2:] == pytest.approx([1.18, 1.2])  # caught up with arrival time again
+
+
+def test_feed_seq_jump_does_not_break_the_line():
+    feed = feed_of(moving(1, 0.0), moving(120, 4.8))
+    assert gaps(feed) == [False] * 4
+
+
+def test_feed_long_silence_breaks_the_line():
+    feed = feed_of(moving(1, 0.0), moving(2, 5.0), moving(3, 10.1))  # exactly 5 s is still fine
+    assert gaps(feed) == [False, False, False, False, True, False]
+    feed = feed_of(adv(SAMPLE_A, 0.0), adv(SAMPLE_B, 5.0), adv(SAMPLE_A, 10.1))
+    assert gaps(feed) == [False, False, True]
+
+
+def test_feed_repeats_keep_the_line_together():
+    # Silence is measured between adverts, not between points.
+    feed = feed_of(moving(1, 0.0), moving(1, 3.0), moving(1, 6.0), moving(2, 7.0))
+    assert gaps(feed) == [False] * 4
+
+
+def test_feed_placeholder_breaks_the_line():
+    feed = feed_of(moving(30, 0.0), placeholder(1.0), moving(1, 2.0))
+    assert gaps(feed) == [False, False, True, False]
+    feed = feed_of(adv(SAMPLE_A, 0.0), adv("ff ff ff ff ff ff", 1.0), adv(SAMPLE_B, 2.0))
+    assert gaps(feed) == [False, True]
+
+
+def test_feed_unknown_payload_adds_nothing():
+    feed = feed_of(moving(1, 0.0), adv("02 01 05", 1.0))
+    assert len(feed.buffer) == 2
+
+
+# --- AccelFeed: holds while still ------------------------------------------
+
+G1 = (0.0, 0.0, 1.0)
+
+
+def test_hold_follows_now_while_adverts_arrive():
+    feed = feed_of(still(1, 10.0))
+    assert feed.holds(10.0) == []  # nothing to draw yet
+    assert feed.holds(12.0) == [Hold(10.0, 12.0, G1)]
+    feed.update(still(1, 14.0))
+    assert feed.holds(18.0) == [Hold(10.0, 18.0, G1)]
+
+
+def test_hold_goes_back_to_last_advert_when_signal_is_lost():
+    feed = feed_of(still(1, 10.0), still(1, 14.0))
+    assert feed.holds(19.0) == [Hold(10.0, 19.0, G1)]
+    assert feed.holds(19.1) == [Hold(10.0, 14.0, G1)]
+
+
+def test_no_hold_while_moving():
+    feed = feed_of(moving(1, 10.0), moving(1, 11.0))
+    assert feed.holds(12.0) == []
+
+
+def test_hold_stays_in_history_when_motion_resumes():
+    feed = feed_of(still(1, 10.0), still(1, 14.0), moving(3, 15.0))
+    (hold,) = feed.holds(16.0)
+    assert hold.t0 == 10.0
+    assert hold.t1 == pytest.approx(14.98)  # up to the first new point
+    assert gaps(feed) == [False, True, False]  # no sloping line across the rest
+
+
+def test_small_bump_starts_a_new_hold():
+    # Too few interrupts for a moving block: still -> new still block.
+    feed = feed_of(still(1, 10.0), still(2, 13.0, z=8192))
+    assert feed.holds(15.0) == [Hold(10.0, 13.0, G1), Hold(13.0, 15.0, (0.0, 0.0, 0.5))]
+
+
+def test_hold_ends_at_last_advert_if_the_board_restarts_or_was_out_of_range():
+    feed = feed_of(still(1, 10.0), still(1, 12.0), placeholder(13.0))
+    assert feed.holds(14.0) == [Hold(10.0, 12.0, G1)]
+    feed = feed_of(still(1, 10.0), still(1, 12.0), moving(9, 20.0))
+    assert feed.holds(21.0) == [Hold(10.0, 12.0, G1)]
+    assert gaps(feed) == [False, True, False]
+
+
+def test_hold_uses_the_newer_sample_of_a_two_sample_still_block():
+    # Later firmware may send motion = 0 with two real samples.
+    feed = feed_of(adv(encode_v1(1, 0, (0, 0, 8192), (0, 0, 16384)).hex(), 10.0))
+    assert len(feed.buffer) == 2
+    assert feed.holds(11.0) == [Hold(10.0, 11.0, G1)]
+
+
+# The shake recorded from the board on 2026-12-21: (arrival s, seq, moving).
+V1_SHAKE = [(1.385, 104, 0), (2.207, 104, 0), (6.106, 104, 0), (10.830, 104, 0), (15.563, 104, 0),
+            (17.205, 104, 0), (17.326, 105, 1), (17.569, 111, 1), (17.685, 114, 1), (17.807, 117, 1),
+            (17.908, 119, 1), (18.026, 122, 1), (19.111, 124, 1), (20.749, 125, 0), (21.366, 125, 0),
+            (24.639, 125, 0)]
+
+
+def test_feed_replay_v1_shake():
+    feed = feed_of(*(moving(q, t) if m else still(q, t) for t, q, m in V1_SHAKE))
+    assert len(feed.buffer) == 1 + 7 * 2 + 1
+    assert (feed.blocks_heard, feed.blocks_sent) == (9, 22)
+    assert (np.diff(times(feed)) > 0).all()
+    # Unbroken, except after the first rest (15.9 s, but never 5 s without an advert).
+    assert [i for i, gap in enumerate(gaps(feed)) if gap] == [1]
+    first, second = feed.holds(25.0)
+    assert (first.t0, first.t1) == pytest.approx((1.385, 17.306))
+    assert (second.t0, second.t1) == pytest.approx((20.749, 25.0))
