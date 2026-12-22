@@ -171,7 +171,7 @@ This project's `.vscode/settings.json` sets `"cmake.useCMakePresets"` to `"never
 
 It also still decodes the 6-byte payload of the earlier v0 firmware.
 
-It runs on Windows either as `gui_script\release\RA0L1 Motion Viewer.exe` or with Python 3.11 or newer. From the `gui_script` folder, after the one-time setup:
+It runs on Windows either as a standalone .exe, which you can download from the [latest release](https://github.com/MohamedAliRenesas/RA0L1-BLE-Motion-Logger/releases/latest), or with Python 3.11 or newer. To run it with Python, use the `gui_script` folder after the one-time setup:
 
 ```powershell
 .venv\Scripts\python app.py          # listen for the board

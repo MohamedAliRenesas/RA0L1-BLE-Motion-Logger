@@ -13,21 +13,23 @@ The viewer listens for those advertisements, decodes the X/Y/Z samples in each o
 - For option 2 only: Python 3.11 or newer
 
 There are two ways to run the viewer. Both look and work the same. The .exe saves
-recordings to `release\logs\` (next to itself), the Python version to `logs\` in this
+recordings to a `logs\` folder next to itself, the Python version to `logs\` in this
 folder.
 
 ## Option 1: the .exe (no Python needed)
 
-Double-click **`release\RA0L1 Motion Viewer.exe`**. It takes a few seconds to open, because it
-unpacks itself each time it starts.
+Download the .exe (about 66 MB) from the [latest release](https://github.com/MohamedAliRenesas/RA0L1-BLE-Motion-Logger/releases/latest)
+and double-click it. It takes a few seconds to open, because it unpacks itself each time it
+starts.
 
 The first time on a new PC, Windows may show "Windows protected your PC" because the
 .exe isn't signed: click **More info**, then **Run anyway**.
 
-The options in the table below work too, from PowerShell in this folder, for example:
+The options in the table below work too, from PowerShell in the folder where you saved the
+.exe, for example (GitHub replaces the spaces in the file name with dots):
 
 ```powershell
-& ".\release\RA0L1 Motion Viewer.exe" --sim
+& ".\RA0L1.Motion.Viewer.exe" --sim
 ```
 
 The .exe has no console window, so `--help` shows nothing there.
@@ -174,14 +176,15 @@ powershell -ExecutionPolicy Bypass -File tools\build_exe.ps1
 ```
 
 It runs the tests, builds for about a minute and replaces `release\RA0L1 Motion Viewer.exe`
-(it creates the `release\` folder if it's missing).
+(it creates the `release\` folder if it's missing). Git ignores that folder, so a new .exe
+has to be attached to a GitHub release to share it.
 The build's working files go to your temp folder, not into this one.
 
 ## Folder layout
 
 ```
-release\
-  RA0L1 Motion Viewer.exe   the viewer as one program (option 1)
+release\            created by build_exe.ps1, not in the repository
+  RA0L1 Motion Viewer.exe   the .exe you built
 app.py              start the viewer with Python (option 2)
 requirements.txt    Python libraries, with pinned versions
 ra0l1_viewer\       the viewer's code
